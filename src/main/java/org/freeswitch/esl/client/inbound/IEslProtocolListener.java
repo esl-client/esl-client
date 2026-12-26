@@ -29,5 +29,5 @@ interface IEslProtocolListener {
 
 	void eventReceived(Context ctx, EslEvent event);
 
-	void disconnected();
+	void disconnected(Throwable cause);
 }

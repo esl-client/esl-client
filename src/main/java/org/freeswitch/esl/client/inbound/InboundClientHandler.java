@@ -22,6 +22,8 @@ import org.freeswitch.esl.client.transport.CommandResponse;
 import org.freeswitch.esl.client.transport.event.EslEvent;
 import org.freeswitch.esl.client.transport.message.EslHeaders;
 
+import java.nio.channels.ClosedChannelException;
+
 /**
  * End users of the inbound {@link Client} should not need to use this class.
  * <p/>
@@ -44,6 +46,11 @@ class InboundClientHandler extends AbstractEslClientHandler {
 	private final IEslProtocolListener listener;
 
 	public InboundClientHandler(String password, IEslProtocolListener listener) {
+		this(password, listener, DEFAULT_COMMAND_TIMEOUT_SECONDS);
+	}
+
+	InboundClientHandler(String password, IEslProtocolListener listener, int commandTimeoutSeconds) {
+		super(commandTimeoutSeconds);
 		this.password = password;
 		this.listener = listener;
 	}
@@ -58,7 +65,7 @@ class InboundClientHandler extends AbstractEslClientHandler {
 	protected void handleAuthRequest(ChannelHandlerContext ctx) {
 		log.debug("Auth requested, sending [auth {}]", "*****");
 
-		sendApiSingleLineCommand(ctx.channel(), "auth " + password)
+		sendAuthentication(ctx.channel(), "auth " + password)
 				.thenAccept(response -> {
 					log.debug("Auth response [{}]", response);
 					if (response.getContentType().equals(EslHeaders.Value.COMMAND_REPLY)) {
@@ -68,13 +75,21 @@ class InboundClientHandler extends AbstractEslClientHandler {
 						log.error("Bad auth response message [{}]", response);
 						throw new IllegalStateException("Incorrect auth response");
 					}
+				})
+				.exceptionally(error -> {
+					ctx.close();
+					return null;
 				});
 	}
 
 	@Override
 	protected void handleDisconnectionNotice() {
-		log.debug("Received disconnection notice");
-		listener.disconnected();
+		handleDisconnectionNotice(new ClosedChannelException());
+	}
+
+	@Override
+	protected void handleDisconnectionNotice(Throwable cause) {
+		listener.disconnected(cause);
 	}
 
 }

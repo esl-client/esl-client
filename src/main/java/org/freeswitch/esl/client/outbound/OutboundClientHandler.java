@@ -15,13 +15,17 @@
  */
 package org.freeswitch.esl.client.outbound;
 
+import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import org.freeswitch.esl.client.internal.AbstractEslClientHandler;
 import org.freeswitch.esl.client.internal.Context;
 import org.freeswitch.esl.client.transport.event.EslEvent;
 import org.freeswitch.esl.client.transport.message.EslMessage;
 
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Specialised {@link AbstractEslClientHandler} that implements the base connecction logic for an
@@ -31,18 +35,29 @@ import java.util.concurrent.ExecutorService;
  * the socket client in Outbound mode.  This will result in an incoming {@link EslMessage} that is
  * transformed into an {@link EslEvent} that sub classes can handle.
  * </ul>
- * Note: implementation requirement is that an {@link ExecutionHandler} is placed in the processing
- * pipeline prior to this handler. This will ensure that each incoming message is processed in its
- * own thread (although still guaranteed to be processed in the order of receipt).
  */
 class OutboundClientHandler extends AbstractEslClientHandler {
 
 	private final IClientHandler clientHandler;
-	private final ExecutorService callbackExecutor;
+	private final Executor callbacks;
+	private final ExecutorService ownedCallbacks;
+	private boolean disconnected;
 
 	public OutboundClientHandler(IClientHandler clientHandler, ExecutorService callbackExecutor) {
+		this(clientHandler, callbackExecutor, DEFAULT_COMMAND_TIMEOUT_SECONDS);
+	}
+
+	OutboundClientHandler(IClientHandler clientHandler, ExecutorService callbackExecutor, int commandTimeoutSeconds) {
+		super(commandTimeoutSeconds);
 		this.clientHandler = clientHandler;
-		this.callbackExecutor = callbackExecutor;
+		// Direct users of OutboundChannelInitializer may not have a SocketClient owner.
+		if (callbackExecutor == null) {
+			ownedCallbacks = Executors.newSingleThreadExecutor(new DefaultThreadFactory("esl-outbound-callback", false));
+			callbacks = ownedCallbacks;
+		} else {
+			ownedCallbacks = null;
+			callbacks = MoreExecutors.newSequentialExecutor(callbackExecutor);
+		}
 	}
 
 	@Override
@@ -58,15 +73,15 @@ class OutboundClientHandler extends AbstractEslClientHandler {
 						new EslEvent(response, true)))
 				.exceptionally(throwable -> {
 					ctx.channel().close();
-					handleDisconnectionNotice();
 					return null;
 				});
 	}
 
 	@Override
-	protected void handleEslEvent(final ChannelHandlerContext ctx, final EslEvent event) {
-		callbackExecutor.execute(() -> clientHandler.onEslEvent(
-				new Context(ctx.channel(), OutboundClientHandler.this), event));
+	protected synchronized void handleEslEvent(final ChannelHandlerContext ctx, final EslEvent event) {
+		if (!disconnected) {
+			callbacks.execute(() -> clientHandler.onEslEvent(new Context(ctx.channel(), this), event));
+		}
 	}
 
 	@Override
@@ -76,7 +91,17 @@ class OutboundClientHandler extends AbstractEslClientHandler {
 	}
 
 	@Override
-	protected void handleDisconnectionNotice() {
-		log.debug("Received disconnection notice");
+	protected synchronized void handleDisconnectionNotice() {
+		if (disconnected) {
+			return;
+		}
+		disconnected = true;
+		try {
+			callbacks.execute(clientHandler::onDisconnected);
+		} finally {
+			if (ownedCallbacks != null) {
+				ownedCallbacks.shutdown();
+			}
+		}
 	}
 }

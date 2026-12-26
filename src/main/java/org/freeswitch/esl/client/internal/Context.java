@@ -11,7 +11,6 @@ import java.util.concurrent.CompletableFuture;
 import static com.google.common.base.Preconditions.*;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.base.Throwables.propagate;
-import static com.google.common.util.concurrent.Futures.getUnchecked;
 import static org.freeswitch.esl.client.internal.IModEslApi.EventFormat.*;
 
 public class Context implements IModEslApi {
@@ -26,7 +25,7 @@ public class Context implements IModEslApi {
 
 	@Override
 	public boolean canSend() {
-		return channel != null && channel.isActive();
+		return channel != null && channel.isActive() && !handler.isTerminated();
 	}
 
 	/**
@@ -44,7 +43,7 @@ public class Context implements IModEslApi {
 
 		try {
 
-			return getUnchecked(handler.sendApiSingleLineCommand(channel, command.toLowerCase().trim()));
+			return handler.sendAndWait(channel, command.toLowerCase().trim());
 
 		} catch (Throwable t) {
 			throw propagate(t);
@@ -74,7 +73,7 @@ public class Context implements IModEslApi {
 				sb.append(' ').append(arg);
 			}
 
-			return getUnchecked(handler.sendApiSingleLineCommand(channel, sb.toString()));
+			return handler.sendAndWait(channel, sb.toString());
 
 		} catch (Throwable t) {
 			throw propagate(t);
@@ -137,7 +136,7 @@ public class Context implements IModEslApi {
 				sb.append(' ').append(events);
 			}
 
-			final EslMessage response = getUnchecked(handler.sendApiSingleLineCommand(channel, sb.toString()));
+			final EslMessage response = handler.sendAndWait(channel, sb.toString());
 			return new CommandResponse(sb.toString(), response);
 
 		} catch (Throwable t) {
@@ -155,7 +154,7 @@ public class Context implements IModEslApi {
 	public CommandResponse cancelEventSubscriptions() {
 
 		try {
-			final EslMessage response = getUnchecked(handler.sendApiSingleLineCommand(channel, "noevents"));
+			final EslMessage response = handler.sendAndWait(channel, "noevents");
 			return new CommandResponse("noevents", response);
 		} catch (Throwable t) {
 			throw propagate(t);
@@ -194,7 +193,7 @@ public class Context implements IModEslApi {
 				sb.append(' ').append(valueToFilter);
 			}
 
-			final EslMessage response = getUnchecked(handler.sendApiSingleLineCommand(channel, sb.toString()));
+			final EslMessage response = handler.sendAndWait(channel, sb.toString());
 			return new CommandResponse(sb.toString(), response);
 
 		} catch (Throwable t) {
@@ -222,7 +221,7 @@ public class Context implements IModEslApi {
 				sb.append(' ').append(valueToFilter);
 			}
 
-			final EslMessage response = getUnchecked(handler.sendApiSingleLineCommand(channel, sb.toString()));
+			final EslMessage response = handler.sendAndWait(channel, sb.toString());
 			return new CommandResponse(sb.toString(), response);
 
 		} catch (Throwable t) {
@@ -243,7 +242,8 @@ public class Context implements IModEslApi {
 		checkNotNull(sendMsg, "sendMsg cannot be null");
 
 		try {
-			final EslMessage response = getUnchecked(handler.sendApiMultiLineCommand(channel, sendMsg.getMsgLines()));
+			String command = String.join(AbstractEslClientHandler.LINE_TERMINATOR, sendMsg.getMsgLines());
+			final EslMessage response = handler.sendAndWait(channel, command);
 			return new CommandResponse(sendMsg.toString(), response);
 		} catch (Throwable t) {
 			throw propagate(t);
@@ -264,7 +264,7 @@ public class Context implements IModEslApi {
 			final StringBuilder sb = new StringBuilder();
 			sb.append("log ").append(level.toString());
 
-			final EslMessage response = getUnchecked(handler.sendApiSingleLineCommand(channel, sb.toString()));
+			final EslMessage response = handler.sendAndWait(channel, sb.toString());
 			return new CommandResponse(sb.toString(), response);
 		} catch (Throwable t) {
 			throw propagate(t);
@@ -281,19 +281,16 @@ public class Context implements IModEslApi {
 	public CommandResponse cancelLogging() {
 
 		try {
-			final EslMessage response = getUnchecked(handler.sendApiSingleLineCommand(channel, "nolog"));
+			final EslMessage response = handler.sendAndWait(channel, "nolog");
 			return new CommandResponse("nolog", response);
 		} catch (Throwable t) {
 			throw propagate(t);
 		}
 	}
 
-  public void closeChannel() {
-      try {
-          if(channel != null && channel.isOpen())
-              channel.close();
-      } catch (Throwable t) {
-          throw propagate(t);
-      }
-  }
+	public void closeChannel() {
+		if (channel != null) {
+			handler.close(channel);
+		}
+	}
 }

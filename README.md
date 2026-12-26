@@ -13,6 +13,51 @@ This project is a fork of the unmaintained, original project at
 
 Status: In Progress...
 
+Connection and callback lifecycle
+------------------------------------------------------------------------------
+
+An inbound `Client` can reconnect after `close()`, `terminate()`, or a lost
+connection. `close()` sends `exit` and closes the socket locally even if the
+reply fails. `terminate()` also cancels a connection attempt or an in-progress
+`close()` without waiting for a reply. Concurrent calls to `connect()` and
+attempts to connect during `close()` are rejected.
+
+Each inbound connection owns its I/O group and, by default, a single
+non-daemon callback thread. The outbound `SocketClient` owns its groups and
+shares a default non-daemon callback thread across accepted connections.
+Use `stopAsync().awaitTerminated()` to wait for service shutdown.
+
+Event callbacks run in order per connection. On disconnect, accepted events
+drain before `onDisconnected()` and the library shuts down its own executors.
+An inbound attempt that never authenticated has no disconnect callback.
+A new connection can run while the previous connection's callbacks finish.
+Callbacks should return promptly because shutdown does not interrupt them.
+
+To supply your own executor, call `setCallbackExecutor(executor)` before
+`connect()` or before starting the outbound service. Keep it available until
+callbacks finish. The caller is responsible for shutting it down.
+
+Command reply timeout
+------------------------------------------------------------------------------
+
+Inbound `Client` and outbound `SocketClient` use a **60 second** command
+reply timeout by default. Call `setCommandTimeoutSeconds(120)` to change it
+or `setCommandTimeoutSeconds(0)` to disable it. Negative values are invalid.
+Each connection takes its setting when it is created.
+
+The timer starts when a command is submitted. It covers API calls, subscriptions,
+`sendmsg`, `exit`, and the initial BGAPI reply. After FreeSWITCH acknowledges a
+BGAPI job, the job waits for its `BACKGROUND_JOB` event until completion or
+disconnect. Inbound TCP connection and authentication still use the timeout
+passed to `connect`.
+
+ESL matches ordinary replies in order. A timeout or write failure closes that
+connection and fails its pending requests so that a late reply cannot be
+assigned to another command. Synchronous calls report the failure through
+Guava's unchecked wrapper. Asynchronous calls complete exceptionally. The
+library does not replay commands. A timed-out operation may have run on the
+server, so check its outcome before retrying.
+
 
 Example
 ------------------------------------------------------------------------------
