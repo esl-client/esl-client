@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'io.github.xxd763795151'
-version = '1.0.1'
+version = '1.0.2'
 
 tasks.register('sourcesJar', Jar) {
     dependsOn classes
