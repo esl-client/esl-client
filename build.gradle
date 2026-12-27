@@ -73,7 +73,7 @@ publishing {
             pom {
                 name = 'FreeSWITCH ESL Client'
                 description = 'FreeSWITCH Event Socket Library Client for Java'
-                url = 'https://github.com/xxd763795151/esl-client'
+                url = 'https://github.com/xxd763795151/freeswitch-esl-client'
                 licenses {
                     license {
                         name = 'The Apache License, Version 2.0'
@@ -88,9 +88,9 @@ publishing {
                     }
                 }
                 scm {
-                    connection = 'scm:git:git://github.com/xxd763795151/esl-client.git'
-                    developerConnection = 'scm:git:ssh://github.com/xxd763795151/esl-client.git'
-                    url = 'https://github.com/xxd763795151/esl-client'
+                    connection = 'scm:git:git://github.com/xxd763795151/freeswitch-esl-client.git'
+                    developerConnection = 'scm:git:ssh://github.com/xxd763795151/freeswitch-esl-client.git'
+                    url = 'https://github.com/xxd763795151/freeswitch-esl-client'
                 }
             }
         }
