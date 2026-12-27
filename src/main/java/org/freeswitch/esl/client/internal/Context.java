@@ -1,6 +1,7 @@
 package org.freeswitch.esl.client.internal;
 
 import io.netty.channel.Channel;
+import org.freeswitch.esl.client.EslClientStats;
 import org.freeswitch.esl.client.transport.CommandResponse;
 import org.freeswitch.esl.client.transport.SendMsg;
 import org.freeswitch.esl.client.transport.event.EslEvent;
@@ -21,6 +22,15 @@ public class Context implements IModEslApi {
 	public Context(Channel channel, AbstractEslClientHandler clientHandler) {
 		this.handler = clientHandler;
 		this.channel = channel;
+	}
+
+	/** Snapshot of this connection's async requests and the shared completion pools. */
+	public EslClientStats getAsyncStats() {
+		return handler.stats();
+	}
+
+	public void checkBlockingAllowed() {
+		CommandQueue.checkBlockingAllowed(channel);
 	}
 
 	@Override
@@ -89,7 +99,8 @@ public class Context implements IModEslApi {
 	 *
 	 * @param command API command to send
 	 * @param arg     command arguments
-	 * @return String Job-UUID that the server will tag result event with.
+	 * @return a future for the matching BACKGROUND_JOB event. Local overload fails it with
+	 * {@link org.freeswitch.esl.client.EslClientOverloadedException} before sending.
 	 */
 	@Override
 	public CompletableFuture<EslEvent> sendBackgroundApiCommand(String command, String arg) {

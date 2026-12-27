@@ -28,6 +28,7 @@ import io.netty.util.concurrent.DefaultEventExecutor;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import org.freeswitch.esl.client.internal.AbstractEslClientHandler;
+import org.freeswitch.esl.client.internal.AsyncCompletions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -86,6 +87,7 @@ public class SocketClient extends AbstractService {
 	@Override
 	protected void doStart() {
 		try {
+			AsyncCompletions.initialize();
 			bossGroup = new NioEventLoopGroup(1, new DefaultThreadFactory("esl-outbound-boss", false));
 			workerGroup = new NioEventLoopGroup(0, new DefaultThreadFactory("esl-outbound-io", false));
 			ExecutorService callbacks = callbackExecutor;

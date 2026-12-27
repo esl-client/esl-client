@@ -2,9 +2,11 @@ package org.freeswitch.esl.client.inbound;
 
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.netty.channel.EventLoopGroup;
+import io.netty.handler.codec.CorruptedFrameException;
 import org.freeswitch.esl.client.internal.Context;
 import org.freeswitch.esl.client.internal.IModEslApi.EventFormat;
 import org.freeswitch.esl.client.transport.event.EslEvent;
+import org.freeswitch.esl.client.transport.message.EslMessage;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -29,6 +31,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.*;
@@ -39,6 +42,14 @@ public class ClientDisconnectTest {
 		final List<EventLoopGroup> workers = new CopyOnWriteArrayList<>();
 		final List<ExecutorService> executors = new CopyOnWriteArrayList<>();
 		CountDownLatch registrationGate;
+		LongSupplier clock = System::nanoTime;
+		CountDownLatch creatingCallbacks;
+		CountDownLatch resumeCreation;
+
+		@Override
+		long nanoTime() {
+			return clock.getAsLong();
+		}
 
 		@Override
 		EventLoopGroup createWorkerGroup(long id) {
@@ -54,6 +65,10 @@ public class ClientDisconnectTest {
 		ExecutorService createCallbackExecutor(long id) {
 			ExecutorService executor = super.createCallbackExecutor(id);
 			executors.add(executor);
+			if (creatingCallbacks != null) {
+				creatingCallbacks.countDown();
+				awaitGate(resumeCreation);
+			}
 			return executor;
 		}
 
@@ -79,7 +94,7 @@ public class ClientDisconnectTest {
 	private final Object containerLock = new Object();
 	private final CountDownLatch disconnected = new CountDownLatch(1);
 	private final AtomicInteger callbacks = new AtomicInteger();
-	private final ExecutorService caller = Executors.newSingleThreadExecutor(task -> {
+	private final ExecutorService caller = Executors.newFixedThreadPool(2, task -> {
 		Thread thread = new Thread(task, "test-esl-caller");
 		thread.setDaemon(true);
 		return thread;
@@ -135,7 +150,7 @@ public class ClientDisconnectTest {
 	private void acceptPeer() throws IOException {
 		peer = server.accept();
 		peer.setSoTimeout(3000);
-		input = new BufferedReader(new InputStreamReader(peer.getInputStream(), StandardCharsets.US_ASCII));
+		input = new BufferedReader(new InputStreamReader(peer.getInputStream(), StandardCharsets.UTF_8));
 	}
 
 	private void sendEvent(String name) throws IOException {
@@ -146,6 +161,12 @@ public class ClientDisconnectTest {
 
 	private void send(String message) throws IOException {
 		peer.getOutputStream().write((message + "\n\n").getBytes(StandardCharsets.US_ASCII));
+	}
+
+	private void sendApiResponse(String body) throws IOException {
+		byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+		send("Content-Type: api/response\nContent-Length: " + bytes.length);
+		peer.getOutputStream().write(bytes);
 	}
 
 	private void expect(String command) throws IOException {
@@ -172,6 +193,49 @@ public class ClientDisconnectTest {
 		} catch (ExecutionException failed) {
 			return failed.getCause();
 		}
+	}
+
+	@Test
+	public void emptyApiReplyCompletesWithoutAnotherFrameAndConnectionStaysUsable() throws Exception {
+		connect();
+		Future<EslMessage> first = caller.submit(() -> client.sendApiCommand("status", null));
+		expect("api status");
+		send("Content-Type: api/response\nContent-Length: 0");
+		// Do not send another byte or close the peer until the empty reply arrives.
+		EslMessage empty = first.get(2, SECONDS);
+		assertEquals(Integer.valueOf(0), empty.getContentLength());
+		assertTrue(empty.getBodyLines().isEmpty());
+
+		Future<EslMessage> next = caller.submit(() -> client.sendApiCommand("status", null));
+		expect("api status");
+		sendApiResponse("OK");
+		assertEquals(Arrays.asList("OK"), next.get(2, SECONDS).getBodyLines());
+		assertTrue(client.canSend());
+	}
+
+	@Test
+	public void apiArgumentsAndRepliesUseUtf8OnTheWire() throws Exception {
+		connect();
+		String argument = "\u4e2d\u6587 \ud83d\ude0a";
+		Future<EslMessage> command = caller.submit(() -> client.sendApiCommand("echo", argument));
+		expect("api echo " + argument);
+		sendApiResponse(argument);
+		assertEquals(Arrays.asList(argument), command.get(2, SECONDS).getBodyLines());
+	}
+
+	@Test
+	public void invalidContentLengthFailsPendingCommandAndDisconnectsOnce() throws Exception {
+		connect();
+		Future<EslMessage> command = caller.submit(() -> client.sendApiCommand("status", null));
+		expect("api status");
+		send("Content-Type: api/response\nContent-Length: -1");
+		Throwable error = failure(command);
+		assertTrue(error instanceof UncheckedExecutionException);
+		assertTrue(error.getCause() instanceof CorruptedFrameException);
+		assertEquals(-1, input.read());
+		client.assertReleased();
+		assertFalse(client.canSend());
+		assertEquals(1, callbacks.get());
 	}
 
 	@Test
@@ -238,6 +302,27 @@ public class ClientDisconnectTest {
 	}
 
 	@Test
+	public void disconnectNoticeNotifiesOnceAndSilentReconnectCannotReuseAuthentication() throws Exception {
+		connect();
+		send("Content-Type: text/disconnect-notice");
+		assertEquals(-1, input.read());
+		peer.close();
+		client.assertReleased();
+		assertEquals(1, callbacks.get());
+
+		Future<?> retry = startConnect(1);
+		acceptPeer();
+		assertFalse(client.canSend());
+		Throwable error = failure(retry);
+		assertTrue(error instanceof InboundConnectionFailure);
+		assertTrue(error.getCause() instanceof TimeoutException);
+		assertEquals(-1, input.read());
+		client.assertReleased();
+		assertFalse(client.canSend());
+		assertEquals(1, callbacks.get());
+	}
+
+	@Test
 	public void disconnectWhileAuthenticatingFailsBeforeConnectDeadline() throws Exception {
 		Future<?> connecting = accept();
 		send("Content-Type: auth/request");
@@ -287,16 +372,18 @@ public class ClientDisconnectTest {
 		}
 	}
 
-	@Test
-	public void exitAckClosesLocallyAndActiveReconnectRetiresPreviousSession() throws Exception {
-		connect();
-		Future<?> replacement = startConnect(5);
-		expect("exit");
-		send("Content-Type: command/reply\nReply-Text: +OK bye");
-		assertEquals(-1, input.read());
+	private Future<?> replaceActiveConnection(int timeout) throws IOException {
+		Future<?> replacement = startConnect(timeout);
+		assertEquals("Reconnect must close the silent peer without sending exit", -1, input.read());
 		peer.close();
 		acceptPeer();
-		authenticate(replacement);
+		return replacement;
+	}
+
+	@Test
+	public void activeReconnectSkipsExitAndExplicitCloseStillWaitsForReply() throws Exception {
+		connect();
+		authenticate(replaceActiveConnection(5));
 		assertTrue(client.workers.get(0).terminationFuture().await(3, SECONDS));
 		assertTrue(client.executors.get(0).awaitTermination(3, SECONDS));
 		assertEquals(1, callbacks.get());
@@ -304,11 +391,117 @@ public class ClientDisconnectTest {
 
 		Future<?> closing = caller.submit(client::close);
 		expect("exit");
+		assertFalse(closing.isDone());
 		send("Content-Type: command/reply\nReply-Text: +OK bye");
 		closing.get(3, SECONDS);
 		assertEquals(-1, input.read());
 		client.assertReleased();
 		assertEquals(2, callbacks.get());
+	}
+
+	@Test
+	public void activeReconnectFailsPendingCommandsEvenWithReplyTimeoutDisabled() throws Exception {
+		CountDownLatch afterJobReply = new CountDownLatch(1);
+		client.addEventListener((ctx, event) -> afterJobReply.countDown());
+		client.setCommandTimeoutSeconds(0);
+		connect();
+		Future<?> job = client.sendBackgroundApiCommand("status", null);
+		expect("bgapi status");
+		send("Content-Type: command/reply\nReply-Text: +OK Job-UUID: old\nJob-UUID: old");
+		// The event proves the preceding BGAPI reply was processed before reconnect.
+		sendEvent("CHANNEL_ANSWER");
+		assertTrue(afterJobReply.await(3, SECONDS));
+		assertFalse(job.isDone());
+		Future<?> unacknowledged = client.sendBackgroundApiCommand("version", null);
+		expect("bgapi version");
+		Future<?> command = caller.submit(() -> client.sendApiCommand("status", null));
+		expect("api status");
+
+		Future<?> replacement = replaceActiveConnection(5);
+		assertTrue(failure(command).getCause() instanceof ClosedChannelException);
+		assertTrue(failure(unacknowledged) instanceof ClosedChannelException);
+		assertTrue(failure(job) instanceof ClosedChannelException);
+		authenticate(replacement);
+		Future<EslMessage> next = caller.submit(() -> client.sendApiCommand("status", null));
+		expect("api status");
+		sendApiResponse("OK");
+		assertEquals(Arrays.asList("OK"), next.get(2, SECONDS).getBodyLines());
+	}
+
+	@Test
+	public void activeReconnectDoesNotWaitForBlockedEventListener() throws Exception {
+		CountDownLatch started = new CountDownLatch(1);
+		CountDownLatch resume = new CountDownLatch(1);
+		client.addEventListener((ctx, event) -> {
+			started.countDown();
+			awaitGate(resume);
+		});
+		connect();
+		try {
+			sendEvent("CHANNEL_ANSWER");
+			assertTrue(started.await(3, SECONDS));
+			authenticate(replaceActiveConnection(5));
+			assertTrue(client.workers.get(0).terminationFuture().await(3, SECONDS));
+			assertEquals(0, callbacks.get());
+		} finally {
+			resume.countDown();
+		}
+		assertTrue(client.executors.get(0).awaitTermination(3, SECONDS));
+		assertEquals(1, callbacks.get());
+		assertTrue(client.canSend());
+	}
+
+	@Test
+	public void retiringOldConnectionConsumesReplacementDeadline() throws Exception {
+		connect();
+		// Simulate a full second spent retiring the old connection, without sleeping.
+		ExecutorService oldCallbacks = client.executors.get(0);
+		client.clock = () -> oldCallbacks.isShutdown() ? SECONDS.toNanos(1) : 0;
+		Throwable error = failure(startConnect(1));
+		assertTrue(error instanceof InboundConnectionFailure);
+		assertTrue(error.getCause() instanceof TimeoutException);
+		assertEquals(-1, input.read());
+		assertEquals(1, client.workers.size());
+		assertEquals(1, client.executors.size());
+		client.assertReleased();
+		assertEquals(1, callbacks.get());
+		assertFalse(client.canSend());
+	}
+
+	@Test
+	public void terminateDuringReplacementCancelsUnpublishedConnection() throws Exception {
+		connect();
+		client.creatingCallbacks = new CountDownLatch(1);
+		client.resumeCreation = new CountDownLatch(1);
+		Future<?> replacement = startConnect(5);
+		try {
+			assertTrue(client.creatingCallbacks.await(3, SECONDS));
+			assertEquals(-1, input.read());
+			client.terminate();
+		} finally {
+			client.resumeCreation.countDown();
+		}
+		assertTrue(failure(replacement) instanceof InboundConnectionFailure);
+		assertEquals(1, client.workers.size());
+		assertEquals(2, client.executors.size());
+		client.assertReleased();
+		assertEquals(1, callbacks.get());
+		assertFalse(client.canSend());
+		peer.close();
+		connect();
+	}
+
+	@Test
+	public void silentReplacementReleasesBothSessionsAndNotifiesOnlyOldConnection() throws Exception {
+		connect();
+		Future<?> replacement = replaceActiveConnection(1);
+		Throwable error = failure(replacement);
+		assertTrue(error instanceof InboundConnectionFailure);
+		assertTrue(error.getCause() instanceof TimeoutException);
+		assertEquals(-1, input.read());
+		client.assertReleased();
+		assertEquals(1, callbacks.get());
+		assertFalse(client.canSend());
 	}
 
 	@Test

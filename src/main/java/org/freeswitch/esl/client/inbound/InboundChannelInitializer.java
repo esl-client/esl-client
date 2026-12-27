@@ -7,6 +7,8 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.string.StringEncoder;
 import org.freeswitch.esl.client.transport.message.EslFrameDecoder;
 
+import java.nio.charset.StandardCharsets;
+
 /**
  * End users of the {@link Client} should not need to use this class.
  * <p/>
@@ -27,6 +29,6 @@ class InboundChannelInitializer extends ChannelInitializer<SocketChannel> {
 
         // now the inbound client logic
         pipeline.addLast("clientHandler", handler);
-        pipeline.addLast("encoder", new StringEncoder());
+        pipeline.addLast("encoder", new StringEncoder(StandardCharsets.UTF_8));
     }
 }

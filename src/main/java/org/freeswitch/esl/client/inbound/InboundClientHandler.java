@@ -36,9 +36,8 @@ import java.nio.channels.ClosedChannelException;
  * To signal the observing {@link IEslProtocolListener} (expected to be the Inbound client
  * implementation) when ESL events are received.
  * </ul>
- * Note: implementation requirement is that an {@link ExecutionHandler} is placed in the processing
- * pipeline prior to this handler. This will ensure that each incoming message is processed in its
- * own thread (although still guaranteed to be processed in the order of receipt).
+ * Authentication replies and events reach the protocol listener in order on the channel's
+ * event loop. The session dispatches accepted events to the application callback executor.
  */
 class InboundClientHandler extends AbstractEslClientHandler {
 

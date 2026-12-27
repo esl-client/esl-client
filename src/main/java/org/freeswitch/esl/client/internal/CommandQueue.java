@@ -4,6 +4,8 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import org.freeswitch.esl.client.EslClientOverloadedException;
+import org.freeswitch.esl.client.EslClientStats;
 import org.freeswitch.esl.client.transport.event.EslEvent;
 import org.freeswitch.esl.client.transport.message.EslHeaders.Name;
 import org.freeswitch.esl.client.transport.message.EslMessage;
@@ -29,10 +31,13 @@ import static com.google.common.util.concurrent.Futures.getUnchecked;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /**
- * One FIFO per connection. Only the first reply to a BGAPI command is ordered.
+ * One writer per connection. The oldest command awaiting a reply, or the first
+ * unsent command if there are no outstanding writes, owns the deadline timer.
+ * Only the first reply to a BGAPI command is ordered.
  * Once acknowledged, a job is matched by UUID and has no command deadline.
  */
 final class CommandQueue {
+	private static final int WRITE_BATCH_SIZE = 64;
 	private static final ScheduledThreadPoolExecutor TIMER = new ScheduledThreadPoolExecutor(1, task -> {
 		Thread thread = new Thread(task, "esl-command-timeout");
 		thread.setDaemon(true);
@@ -44,8 +49,11 @@ final class CommandQueue {
 	}
 
 	private final Object syncLock = new Object();
-	private final Deque<PendingCommand> apiCalls = new ArrayDeque<>();
-	private final Map<String, CompletableFuture<EslEvent>> backgroundJobs = new HashMap<>();
+	private final Deque<PendingCommand> outgoing = new ArrayDeque<>();
+	private final Deque<PendingCommand> awaitingReply = new ArrayDeque<>();
+	private final Map<String, PendingCommand> backgroundJobs = new HashMap<>();
+	private final AsyncCompletions.Connection capacity;
+	private boolean drainScheduled;
 	private final Consumer<Throwable> disconnected;
 	private boolean disconnectNotified;
 	private final long timeoutNanos;
@@ -55,11 +63,20 @@ final class CommandQueue {
 	private volatile Throwable failure;
 
 	CommandQueue(int timeoutSeconds, Consumer<Throwable> disconnected) {
-		this(timeoutSeconds, disconnected, System::nanoTime, TIMER);
+		this(timeoutSeconds, disconnected, AsyncCompletions.shared().newConnection());
+	}
+
+	CommandQueue(int timeoutSeconds, Consumer<Throwable> disconnected, AsyncCompletions.Connection capacity) {
+		this(timeoutSeconds, disconnected, System::nanoTime, TIMER, capacity);
 	}
 
 	CommandQueue(int timeoutSeconds, Consumer<Throwable> disconnected,
 				 LongSupplier nanoTime, ScheduledExecutorService scheduler) {
+		this(timeoutSeconds, disconnected, nanoTime, scheduler, AsyncCompletions.shared().newConnection());
+	}
+
+	private CommandQueue(int timeoutSeconds, Consumer<Throwable> disconnected, LongSupplier nanoTime,
+						 ScheduledExecutorService scheduler, AsyncCompletions.Connection capacity) {
 		if (timeoutSeconds < 0) {
 			throw new IllegalArgumentException("Command timeout must be non-negative");
 		}
@@ -67,6 +84,11 @@ final class CommandQueue {
 		this.disconnected = disconnected;
 		this.nanoTime = nanoTime;
 		this.scheduler = scheduler;
+		this.capacity = capacity;
+	}
+
+	EslClientStats stats() {
+		return capacity.stats();
 	}
 
 	boolean isTerminated() {
@@ -82,11 +104,24 @@ final class CommandQueue {
 		return submit(channel, message, Kind.AUTH).reply;
 	}
 
+	// Like authentication, the outbound handshake has no user continuations.
+	// It has a normal command deadline and must enqueue onConnect before later events.
+	CompletableFuture<EslMessage> connect(Channel channel, String message) {
+		return submit(channel, message, Kind.CONNECT).reply;
+	}
+
 	CompletableFuture<EslEvent> sendBackground(Channel channel, String message) {
 		return submit(channel, message, Kind.BACKGROUND).job;
 	}
 
+	static void checkBlockingAllowed(Channel channel) {
+		if (channel.eventLoop().inEventLoop()) {
+			throw new IllegalStateException("Cannot wait for an ESL reply on the channel's I/O thread");
+		}
+	}
+
 	EslMessage sendAndWait(Channel channel, String message) {
+		checkBlockingAllowed(channel);
 		PendingCommand command = submit(channel, message, Kind.SYNC);
 		if (timeoutNanos > 0) {
 			try {
@@ -111,51 +146,115 @@ final class CommandQueue {
 
 	private PendingCommand submit(Channel channel, String message, Kind kind) {
 		PendingCommand command;
-		ChannelFuture write = null;
 		Termination termination = null;
 		synchronized (syncLock) {
-			// Registration and submission must follow exactly the same order on the wire.
-			command = new PendingCommand(message, kind, nanoTime.getAsLong() + timeoutNanos);
-			if (!isTerminated()) {
-				apiCalls.addLast(command);
+			boolean async = kind == Kind.COMMAND || kind == Kind.BACKGROUND;
+			boolean active = !isTerminated() && channel.isActive();
+			AsyncCompletions.Permit permit = active && async ? capacity.tryAcquire() : null;
+			command = new PendingCommand(message, kind, nanoTime.getAsLong() + timeoutNanos, permit);
+			// No caller has received this future yet. Rejections never consume a
+			// completion slot or put a command on the wire.
+			if (!active) {
+				command.fail(new ClosedChannelException());
+				if (!isTerminated()) {
+					termination = stop(new ClosedChannelException());
+				}
+			} else if (async && permit == null) {
+				command.fail(new EslClientOverloadedException("ESL async request limit reached. Command not sent"));
+			} else {
+				if (async) {
+					command.result().whenComplete((value, error) -> {
+						if (command.result().isCancelled()) {
+							cancel(channel, command);
+						}
+					});
+				}
+				outgoing.addLast(command);
 				try {
-					write = writeCommand(channel, message);
-					if (write.isDone() && !write.isSuccess() && !isTerminated()) {
-						termination = stop(writeFailure(write));
+					if (oldestCommand() == command) {
+						scheduleHead(channel);
 					}
-				} catch (Exception error) {
-					if (!isTerminated()) {
-						termination = stop(error);
+					if (!drainScheduled) {
+						// Always enqueue, including submissions from the event loop itself.
+						drainScheduled = true;
+						channel.eventLoop().execute(() -> drain(channel));
 					}
+				} catch (RuntimeException error) {
+					termination = stop(error);
 				}
 			}
 		}
-
 		if (termination != null) {
 			termination.finish(channel, null);
-		} else if (write == null) {
-			command.fail(new ClosedChannelException());
-		} else if (!write.isSuccess()) {
-			// Even a listener on an already failed write may run immediately.
-			write.addListener((ChannelFuture result) -> {
-				if (!result.isSuccess()) {
-					terminate(channel, writeFailure(result));
-				}
-			});
 		}
 		return command;
 	}
 
-	private ChannelFuture writeCommand(Channel channel, String message) throws ClosedChannelException, TimeoutException {
-		if (!channel.isActive()) {
-			throw new ClosedChannelException();
+	private PendingCommand oldestCommand() {
+		return awaitingReply.isEmpty() ? outgoing.peekFirst() : awaitingReply.getFirst();
+	}
+
+	// A cancelled write still owns its FIFO position until the peer replies.
+	// Once acknowledged, a cancelled job can be forgotten immediately.
+	private void cancel(Channel channel, PendingCommand command) {
+		synchronized (syncLock) {
+			boolean first = oldestCommand() == command;
+			if (outgoing.remove(command)) {
+				if (first) {
+					cancelTimer();
+					scheduleHead(channel);
+				}
+			} else if (command.jobId == null || !backgroundJobs.remove(command.jobId, command)) {
+				return;
+			}
 		}
-		if (apiCalls.size() == 1) {
-			scheduleHead(channel);
-		} else if (isExpired(apiCalls.getFirst())) {
-			throw apiCalls.getFirst().timeout();
+		command.permit.release();
+	}
+
+	// Only this task writes to the channel. Yield between batches so continuous
+	// submissions cannot monopolize an event loop shared with other connections.
+	private void drain(Channel channel) {
+		try {
+			for (int i = 0; i < WRITE_BATCH_SIZE; i++) {
+				ChannelFuture write;
+				synchronized (syncLock) {
+					if (outgoing.isEmpty()) {
+						drainScheduled = false;
+						return;
+					}
+					if (!channel.isActive()) {
+						throw new ClosedChannelException();
+					}
+					PendingCommand first = oldestCommand();
+					if (isExpired(first)) {
+						throw first.timeout();
+					}
+					PendingCommand command = outgoing.getFirst();
+					if (command.permit != null && command.result().isCancelled()) {
+						cancel(channel, command);
+						continue;
+					}
+					awaitingReply.addLast(outgoing.removeFirst());
+					write = channel.writeAndFlush(command.message);
+					command.message = null;
+				}
+				if (write.isDone()) {
+					if (!write.isSuccess()) {
+						terminate(channel, writeFailure(write));
+						return;
+					}
+				} else {
+					write.addListener((ChannelFuture result) -> {
+						if (!result.isSuccess()) {
+							terminate(channel, writeFailure(result));
+						}
+					});
+				}
+			}
+			channel.eventLoop().execute(() -> drain(channel));
+		} catch (Exception error) {
+			terminate(channel, error);
 		}
-		return channel.writeAndFlush(message);
 	}
 
 	private static Throwable writeFailure(ChannelFuture write) {
@@ -166,7 +265,7 @@ final class CommandQueue {
 		PendingCommand command;
 		Termination expired = null;
 		synchronized (syncLock) {
-			command = apiCalls.peekFirst();
+			command = awaitingReply.peekFirst();
 			if (command == null) {
 				return false;
 			}
@@ -174,14 +273,20 @@ final class CommandQueue {
 				// A late reply cannot succeed just because the timer thread was delayed.
 				expired = stop(command.timeout());
 			} else {
-				apiCalls.removeFirst();
+				awaitingReply.removeFirst();
 				cancelTimer();
 				scheduleHead(channel);
 				if (command.job != null) {
+					if (command.job.isCancelled()) {
+						command.permit.release();
+						return true;
+					}
 					String jobId = message.getHeaderValue(Name.JOB_UUID);
 					if (jobId != null && !jobId.isEmpty() && !backgroundJobs.containsKey(jobId)) {
 						// Transfer ownership before the next event or a concurrent disconnect.
-						backgroundJobs.put(jobId, command.job);
+						command.jobId = jobId;
+						command.permit.markJobAcknowledged();
+						backgroundJobs.put(jobId, command);
 						return true;
 					}
 				} else if (command.kind == Kind.SYNC) {
@@ -192,7 +297,7 @@ final class CommandQueue {
 		if (expired != null) {
 			expired.finish(channel, null);
 		} else if (command.job == null) {
-			command.reply.complete(message);
+			command.completeReply(message);
 		} else {
 			command.fail(new IllegalStateException("Missing or duplicate Job-UUID header in bgapi response"));
 		}
@@ -200,17 +305,17 @@ final class CommandQueue {
 	}
 
 	void receiveJob(String id, EslEvent event) {
-		CompletableFuture<EslEvent> job;
+		PendingCommand command;
 		synchronized (syncLock) {
-			job = backgroundJobs.remove(id);
+			command = backgroundJobs.remove(id);
 		}
-		if (job != null) {
-			job.complete(event);
+		if (command != null) {
+			command.permit.succeed(() -> command.job.complete(event));
 		}
 	}
 
 	private void scheduleHead(Channel channel) {
-		PendingCommand head = apiCalls.peekFirst();
+		PendingCommand head = oldestCommand();
 		if (head != null && head.kind != Kind.AUTH && timeoutNanos > 0) {
 			timeoutTask = scheduler.schedule(() -> expire(channel, head),
 					head.deadlineNanos - nanoTime.getAsLong(), NANOSECONDS);
@@ -231,7 +336,7 @@ final class CommandQueue {
 	private void expire(Channel channel, PendingCommand expected) {
 		Termination termination;
 		synchronized (syncLock) {
-			PendingCommand head = apiCalls.peekFirst();
+			PendingCommand head = oldestCommand();
 			if (head == null || (expected != null && head != expected)
 					|| !isExpired(head)) {
 				return;
@@ -243,8 +348,7 @@ final class CommandQueue {
 
 	void channelInactive(Channel channel) {
 		terminate(channel, new ClosedChannelException());
-		// A timeout closes the channel before it completes public futures off the
-		// timer thread. Their continuations must not delay executor cleanup.
+		// A timer may have initiated closure from a different thread.
 		if (failure instanceof TimeoutException) {
 			notifyDisconnected();
 		}
@@ -277,67 +381,61 @@ final class CommandQueue {
 		failure = cause;
 		cancelTimer();
 		Termination termination = new Termination();
-		for (PendingCommand command : apiCalls) {
-			if (command.kind == Kind.SYNC) {
-				termination.waiters.add(command.reply);
-			} else {
-				termination.callbacks.add(command.job != null ? command.job : command.reply);
-			}
-		}
-		apiCalls.clear();
+		termination.detach(awaitingReply);
+		termination.detach(outgoing);
 		termination.callbacks.addAll(backgroundJobs.values());
 		backgroundJobs.clear();
 		return termination;
 	}
 
 	private final class Termination {
-		final List<CompletableFuture<?>> waiters = new ArrayList<>();
-		final List<CompletableFuture<?>> callbacks = new ArrayList<>();
+		final List<PendingCommand> waiters = new ArrayList<>();
+		final List<PendingCommand> callbacks = new ArrayList<>();
+
+		void detach(Deque<PendingCommand> commands) {
+			for (PendingCommand command : commands) {
+				(command.permit == null ? waiters : callbacks).add(command);
+			}
+			commands.clear();
+		}
 
 		void finish(Channel channel, Runnable propagate) {
-			// Private synchronous waiters have no callbacks. Release them first because
-			// onDisconnected may need a lock held by a caller waiting for a reply.
-			waiters.forEach(waiter -> waiter.completeExceptionally(failure));
+			// Unblock synchronous callers first. A listener may need a caller's lock.
+			waiters.forEach(command -> command.fail(failure));
 			try {
 				if (propagate != null) {
 					propagate.run();
 				}
 			} finally {
-				channel.close();
+				ChannelFuture close = channel.close();
+				// Each permit hands off one independent failure task. Never wait for
+				// application continuations before notifying the connection owner.
+				callbacks.forEach(command -> command.fail(failure));
 				if (failure instanceof TimeoutException) {
-					// Never run user code on TIMER. channelInactive can also deliver
-					// the notification if a continuation blocks this task.
-					CompletableFuture.runAsync(() -> {
-						failCallbacks();
-						notifyDisconnected();
-					});
+					close.addListener(ignored -> notifyDisconnected());
 				} else {
-					// An exceptional completion can run arbitrary user code inline.
-					// Keep it off the closing thread, which may be the I/O thread.
-					if (!callbacks.isEmpty()) {
-						CompletableFuture.runAsync(this::failCallbacks);
-					}
 					notifyDisconnected();
 				}
 			}
 		}
-
-		void failCallbacks() {
-			callbacks.forEach(callback -> callback.completeExceptionally(failure));
-		}
 	}
 
-	private enum Kind { SYNC, COMMAND, BACKGROUND, AUTH }
+	private enum Kind { SYNC, COMMAND, BACKGROUND, AUTH, CONNECT }
 
 	private static final class PendingCommand {
 		final Kind kind;
+		final AsyncCompletions.Permit permit;
+		String message;
+		String jobId;
 		final CompletableFuture<EslMessage> reply;
 		final CompletableFuture<EslEvent> job;
 		final long deadlineNanos;
 		final String name;
 		volatile EslMessage received;
 
-		PendingCommand(String message, Kind kind, long deadlineNanos) {
+		PendingCommand(String message, Kind kind, long deadlineNanos, AsyncCompletions.Permit permit) {
+			this.message = message;
+			this.permit = permit;
 			this.kind = kind;
 			this.job = kind == Kind.BACKGROUND ? new CompletableFuture<>() : null;
 			this.reply = job == null ? new CompletableFuture<>() : null;
@@ -354,8 +452,26 @@ final class CommandQueue {
 			return new TimeoutException("ESL command timed out: " + name);
 		}
 
+		CompletableFuture<?> result() {
+			return job == null ? reply : job;
+		}
+
+		void completeReply(EslMessage response) {
+			if (permit == null) {
+				reply.complete(response);
+			} else {
+				permit.succeed(() -> reply.complete(response));
+			}
+		}
+
 		void fail(Throwable failure) {
-			(job == null ? reply : job).completeExceptionally(failure);
+			if (permit == null) {
+				result().completeExceptionally(failure);
+			} else if (result().isCancelled()) {
+				permit.release();
+			} else {
+				permit.fail(() -> result().completeExceptionally(failure));
+			}
 		}
 	}
 }

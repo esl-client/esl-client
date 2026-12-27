@@ -93,6 +93,7 @@ public class CommandQueueTest {
 		CompletableFuture<EslMessage> first = handler.sendApiSingleLineCommand(channel, "api status");
 		CompletableFuture<EslMessage> second = handler.sendApiMultiLineCommand(channel,
 				Arrays.asList("sendmsg", "call-command: execute"));
+		channel.runPendingTasks();
 		assertEquals("api status\n\n", channel.readOutbound());
 		assertEquals("sendmsg\ncall-command: execute\n\n", channel.readOutbound());
 
@@ -109,6 +110,7 @@ public class CommandQueueTest {
 	@Test
 	public void disconnectFailsCommandsAndBothStagesOfBackgroundJobs() throws Exception {
 		CompletableFuture<EslEvent> registered = handler.sendBackgroundApiCommand(channel, "bgapi status");
+		channel.runPendingTasks();
 		channel.writeInbound(jobReply("job-1"));
 		CompletableFuture<EslMessage> first = handler.sendApiSingleLineCommand(channel, "api status");
 		CompletableFuture<EslEvent> unconfirmed = handler.sendBackgroundApiCommand(channel, "bgapi status");
@@ -131,6 +133,7 @@ public class CommandQueueTest {
 			}
 		});
 		CompletableFuture<EslEvent> registered = handler.sendBackgroundApiCommand(channel, "bgapi status");
+		channel.runPendingTasks();
 		channel.writeInbound(jobReply("job-2"));
 		CompletableFuture<EslMessage> pending = handler.sendApiSingleLineCommand(channel, "api status");
 		IOException reset = new IOException("Connection reset");
@@ -157,6 +160,7 @@ public class CommandQueueTest {
 	public void failedWriteRetiresWholeQueueAndKeepsOriginalException() throws Exception {
 		CompletableFuture<EslMessage> first = handler.sendApiSingleLineCommand(channel, "api status");
 		AtomicReference<ChannelPromise> write = new AtomicReference<>();
+		channel.runPendingTasks();
 		channel.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
 			@Override
 			public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
@@ -165,6 +169,7 @@ public class CommandQueueTest {
 		});
 		CompletableFuture<EslMessage> last = handler.sendApiMultiLineCommand(channel, Arrays.asList("sendmsg"));
 		IOException cause = new IOException("Write failed", new IOException("Underlying failure"));
+		channel.runPendingTasks();
 		write.get().setFailure(cause);
 		assertSame(cause, failure(first));
 		assertSame(cause, failure(last));
@@ -176,6 +181,7 @@ public class CommandQueueTest {
 	public void immediateWriteFailureAlsoReleasesEarlierRequests() throws Exception {
 		CompletableFuture<EslMessage> first = handler.sendApiSingleLineCommand(channel, "api status");
 		IOException error = new IOException("Write rejected");
+		channel.runPendingTasks();
 		channel.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
 			@Override
 			public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
@@ -183,6 +189,7 @@ public class CommandQueueTest {
 			}
 		});
 		CompletableFuture<EslEvent> pending = handler.sendBackgroundApiCommand(channel, "bgapi status");
+		channel.runPendingTasks();
 		assertSame(error, failure(first));
 		assertSame(error, failure(pending));
 		assertFalse(channel.isOpen());
@@ -194,9 +201,22 @@ public class CommandQueueTest {
 		for (int i = 0; i < 100; i++) {
 			String id = "job-" + i;
 			CompletableFuture<EslEvent> job = handler.sendBackgroundApiCommand(channel, "bgapi status");
+			channel.runPendingTasks();
 			channel.writeInbound(jobReply(id), jobEvent(id));
 			assertEquals(id, job.get(1, SECONDS).getEventHeaders().get("Job-UUID"));
 		}
+	}
+
+	@Test
+	public void backgroundJobsCompleteByIdWhenEventsArriveInReverseOrder() throws Exception {
+		CompletableFuture<EslEvent> first = handler.sendBackgroundApiCommand(channel, "bgapi first");
+		CompletableFuture<EslEvent> second = handler.sendBackgroundApiCommand(channel, "bgapi second");
+		channel.runPendingTasks();
+		channel.writeInbound(jobReply("a"), jobReply("b"), jobEvent("b"), jobEvent("unrelated"));
+		assertEquals("b", second.get(1, SECONDS).getEventHeaders().get("Job-UUID"));
+		assertFalse(first.isDone());
+		channel.writeInbound(jobEvent("a"));
+		assertEquals("a", first.get(1, SECONDS).getEventHeaders().get("Job-UUID"));
 	}
 
 	@Test
@@ -204,6 +224,7 @@ public class CommandQueueTest {
 		CompletableFuture<EslEvent> job = handler.sendBackgroundApiCommand(channel, "bgapi status");
 		CompletableFuture<EslMessage> next = handler.sendApiSingleLineCommand(channel, "api status");
 		EslMessage response = message(Value.API_RESPONSE);
+		channel.runPendingTasks();
 		channel.writeInbound(message(Value.COMMAND_REPLY), response);
 		assertTrue(failure(job) instanceof IllegalStateException);
 		assertSame(response, next.get(1, SECONDS));
@@ -212,9 +233,11 @@ public class CommandQueueTest {
 	@Test
 	public void timeoutClosesChannelAndFailsRemainingRequestsWithoutLeakingArguments() throws Exception {
 		CompletableFuture<EslEvent> job = handler.sendBackgroundApiCommand(channel, "bgapi status");
+		channel.runPendingTasks();
 		channel.writeInbound(jobReply("registered"));
 		CompletableFuture<EslMessage> first = handler.sendApiSingleLineCommand(channel, "api private-argument");
 		CompletableFuture<EslEvent> next = handler.sendBackgroundApiCommand(channel, "bgapi status");
+		channel.runPendingTasks();
 		Throwable cause = failure(first);
 		assertTrue(cause instanceof TimeoutException);
 		assertFalse(cause.getMessage().contains("private-argument"));
@@ -231,6 +254,8 @@ public class CommandQueueTest {
 		try {
 			CompletableFuture<EslMessage> pending = disabled.sendApiSingleLineCommand(other, "api status");
 			CompletableFuture<EslEvent> job = handler.sendBackgroundApiCommand(channel, "bgapi status");
+			channel.runPendingTasks();
+			other.runPendingTasks();
 			channel.writeInbound(jobReply("long-running"));
 			Thread.sleep(1150);
 			assertTrue(channel.isOpen());

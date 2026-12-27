@@ -1,10 +1,15 @@
 package org.freeswitch.esl.client.internal;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.nio.NioSocketChannel;
 import org.freeswitch.esl.client.transport.message.EslMessage;
 import org.junit.After;
 import org.junit.Test;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.channels.SocketChannel;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
@@ -61,6 +66,7 @@ public class CommandDeadlineTest {
 		assertSame(initial, timer.scheduled);
 		now = SECONDS.toNanos(20);
 		EslMessage reply = new EslMessage();
+		channel.runPendingTasks();
 		commands.receiveReply(channel, reply);
 		assertSame(reply, first.get(1, SECONDS));
 		assertTrue(initial.isCancelled());
@@ -78,11 +84,34 @@ public class CommandDeadlineTest {
 	}
 
 	@Test
+	public void cancellingUnwrittenHeadMovesDeadlineAndIgnoresStaleTimer() throws Exception {
+		CompletableFuture<EslMessage> first = commands.send(channel, "api first");
+		Runnable stale = timer.task;
+		now = SECONDS.toNanos(10);
+		CompletableFuture<EslMessage> next = commands.send(channel, "api next");
+		now = SECONDS.toNanos(20);
+		assertTrue(first.cancel(false));
+		assertEquals(SECONDS.toNanos(50), timer.delayNanos);
+		assertEquals(1, timer.getQueue().size());
+
+		now = SECONDS.toNanos(60);
+		stale.run();
+		channel.runPendingTasks();
+		assertEquals("api next", channel.readOutbound());
+		assertNull(channel.readOutbound());
+		EslMessage response = new EslMessage();
+		commands.receiveReply(channel, response);
+		assertSame(response, next.get(1, SECONDS));
+		assertTrue(timer.getQueue().isEmpty());
+	}
+
+	@Test
 	public void successfulReplyWinsAgainstAlreadyDispatchedTimer() throws Exception {
 		CompletableFuture<EslMessage> first = commands.send(channel, "api status");
 		Runnable timeout = timer.task;
 		now = SECONDS.toNanos(60) - 1;
 		EslMessage response = new EslMessage();
+		channel.runPendingTasks();
 		commands.receiveReply(channel, response);
 		now++;
 		timeout.run();
@@ -107,6 +136,7 @@ public class CommandDeadlineTest {
 	@Test
 	public void expiredReplyIsRejectedEvenWithDelayedTimer() throws Exception {
 		CompletableFuture<EslMessage> result = commands.send(channel, "api first");
+		channel.runPendingTasks();
 		now = SECONDS.toNanos(61);
 		commands.receiveReply(channel, new EslMessage());
 		assertTimedOut(result);
@@ -114,19 +144,29 @@ public class CommandDeadlineTest {
 	}
 
 	@Test
-	public void synchronousCallerEnforcesDeadlineEvenWhenTimerDoesNotRun() {
+	public void synchronousCallerEnforcesDeadlineEvenWhenTimerDoesNotRun() throws Exception {
 		CommandQueue guarded = new CommandQueue(1, error -> {}, () -> {
 			long current = now;
 			now += SECONDS.toNanos(2);
 			return current;
 		}, timer);
-		try {
-			guarded.sendAndWait(channel, "api status");
-			fail("Late command succeeded");
-		} catch (com.google.common.util.concurrent.UncheckedExecutionException error) {
-			assertTrue(error.getCause() instanceof TimeoutException);
+		// EmbeddedChannel treats every caller as its event loop. Use a real loop
+		// to exercise the blocking caller's own deadline, with no timer delivery.
+		NioEventLoopGroup group = new NioEventLoopGroup(1);
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+			 SocketChannel socket = SocketChannel.open(server.getLocalSocketAddress())) {
+			NioSocketChannel connected = new NioSocketChannel(socket);
+			group.register(connected).sync();
+			try {
+				guarded.sendAndWait(connected, "api status");
+				fail("Late command succeeded");
+			} catch (com.google.common.util.concurrent.UncheckedExecutionException error) {
+				assertTrue(error.getCause() instanceof TimeoutException);
+			}
+			assertTrue(connected.closeFuture().await(3, SECONDS));
+		} finally {
+			group.shutdownGracefully(0, 3, SECONDS).sync();
 		}
-		assertFalse(channel.isOpen());
 		assertTrue(timer.scheduled.isCancelled());
 	}
 
@@ -135,6 +175,7 @@ public class CommandDeadlineTest {
 		CommandQueue disabled = new CommandQueue(0, error -> {}, () -> now, timer);
 		CompletableFuture<EslMessage> result = disabled.send(channel, "api status");
 		assertNull(timer.scheduled);
+		channel.runPendingTasks();
 		now = SECONDS.toNanos(600);
 		EslMessage response = new EslMessage();
 		disabled.receiveReply(channel, response);

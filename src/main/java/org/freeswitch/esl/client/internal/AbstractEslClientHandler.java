@@ -18,6 +18,7 @@ package org.freeswitch.esl.client.internal;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
+import org.freeswitch.esl.client.EslClientStats;
 import org.freeswitch.esl.client.transport.event.EslEvent;
 import org.freeswitch.esl.client.transport.event.EslEventHeaderNames;
 import org.freeswitch.esl.client.transport.message.EslHeaders.Value;
@@ -48,6 +49,10 @@ public abstract class AbstractEslClientHandler extends SimpleChannelInboundHandl
 
 	protected AbstractEslClientHandler(int commandTimeoutSeconds) {
 		commands = new CommandQueue(commandTimeoutSeconds, this::handleDisconnectionNotice);
+	}
+
+	EslClientStats stats() {
+		return commands.stats();
 	}
 
 	boolean isTerminated() {
@@ -111,6 +116,10 @@ public abstract class AbstractEslClientHandler extends SimpleChannelInboundHandl
 
 	protected CompletableFuture<EslMessage> sendAuthentication(Channel channel, String command) {
 		return commands.authenticate(channel, command + MESSAGE_TERMINATOR);
+	}
+
+	protected CompletableFuture<EslMessage> sendConnect(Channel channel) {
+		return commands.connect(channel, "connect" + MESSAGE_TERMINATOR);
 	}
 
 	public CompletableFuture<EslMessage> sendApiSingleLineCommand(Channel channel, String command) {

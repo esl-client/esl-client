@@ -21,8 +21,8 @@ import org.freeswitch.esl.client.transport.event.EslEvent;
 /**
  * Interface for observers wanting to be notified of incoming FreeSWITCH Event Socket events.
  * <p/>
- * Events are guaranteed to be processed (and listeners notified) in the order in which the
- * events are received off the wire.
+ * Each connection delivers events in wire order from successful authentication until
+ * closing begins. The first callback can run before {@link Client#connect} returns.
  * <p/>
  * This design ensures that incoming event processing is not blocked by any long-running listener process.
  * However multiple listeners will be notified sequentially, and so one slow listener can cause latency
@@ -36,6 +36,10 @@ public interface IEslEventListener {
 	 */
 	void onEslEvent(Context ctx, EslEvent event);
 
+	/**
+	 * Called once per authenticated connection after its accepted events have drained.
+	 * When reconnecting, the replacement may already be active at this point.
+	 */
 	default void onDisconnected() {
 	}
 

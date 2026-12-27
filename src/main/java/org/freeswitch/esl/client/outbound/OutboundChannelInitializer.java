@@ -8,6 +8,7 @@ import io.netty.handler.codec.string.StringEncoder;
 import org.freeswitch.esl.client.internal.AbstractEslClientHandler;
 import org.freeswitch.esl.client.transport.message.EslFrameDecoder;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.function.IntSupplier;
 
@@ -41,7 +42,7 @@ public class OutboundChannelInitializer extends ChannelInitializer<SocketChannel
         }
         ChannelPipeline pipeline = ch.pipeline();
         // Add the text line codec combination first
-        pipeline.addLast("encoder", new StringEncoder());
+        pipeline.addLast("encoder", new StringEncoder(StandardCharsets.UTF_8));
         // Note that outbound mode requires the decoder to treat many 'headers' as body lines
         pipeline.addLast("decoder", new EslFrameDecoder(8092, true));
 

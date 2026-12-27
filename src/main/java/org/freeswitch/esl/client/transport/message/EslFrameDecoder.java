@@ -17,209 +17,141 @@ package org.freeswitch.esl.client.transport.message;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.handler.codec.CorruptedFrameException;
+import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.ReplayingDecoder;
 import io.netty.handler.codec.TooLongFrameException;
 import org.freeswitch.esl.client.transport.HeaderParser;
 import org.freeswitch.esl.client.transport.message.EslHeaders.Name;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
- * Decoder used by the IO processing pipeline. Client consumers should never need to use
- * this class.
- * <p/>
- * Follows the following decode algorithm (from FreeSWITCH wiki)
- * <pre>
- *    Look for \n\n in your receive buffer
- *
- *    Examine data for existence of Content-Length
- *
- *    If NOT present, process event and remove from receive buffer
- *
- *    IF present, Shift buffer to remove 'header'
- *    Evaluate content-length value
- *
- *    Loop until receive buffer size is >= Content-length
- *    Extract content-length bytes from buffer and process
- * </pre>
+ * Decodes LF-delimited ESL headers followed by an optional UTF-8 body.
+ * Header limits and the outer Content-Length are measured in bytes.
  */
 public class EslFrameDecoder extends ReplayingDecoder<EslFrameDecoder.State> {
-    /**
-     * Line feed character
-     */
     static final byte LF = 10;
 
     protected enum State {
         READ_HEADER,
-        READ_BODY,
+        READ_BODY
     }
 
-    private final Logger log = LoggerFactory.getLogger(this.getClass());
     private final int maxHeaderSize;
+    private final boolean treatUnknownHeadersAsBody;
     private EslMessage currentMessage;
-    private boolean treatUnknownHeadersAsBody = false;
 
     public EslFrameDecoder(int maxHeaderSize) {
-        super(State.READ_HEADER);
-        if (maxHeaderSize <= 0) {
-            throw new IllegalArgumentException(
-                    "maxHeaderSize must be a positive integer: " +
-                            maxHeaderSize);
-        }
-        this.maxHeaderSize = maxHeaderSize;
+        this(maxHeaderSize, false);
     }
 
     public EslFrameDecoder(int maxHeaderSize, boolean treatUnknownHeadersAsBody) {
-        this(maxHeaderSize);
+        super(State.READ_HEADER);
+        if (maxHeaderSize <= 0) {
+            throw new IllegalArgumentException("maxHeaderSize must be a positive integer: " + maxHeaderSize);
+        }
+        this.maxHeaderSize = maxHeaderSize;
         this.treatUnknownHeadersAsBody = treatUnknownHeadersAsBody;
     }
 
     @Override
-    protected void decode(ChannelHandlerContext ctx, ByteBuf buffer, List<Object> out) throws Exception {
-        State state = state();
-
-        log.trace("decode() : state [{}]", state);
-        switch (state) {
-            case READ_HEADER:
-                if (currentMessage == null) {
-                    currentMessage = new EslMessage();
-                }
-                /*
-                 *  read '\n' terminated lines until reach a single '\n'
-                 */
-                boolean reachedDoubleLF = false;
-                while (!reachedDoubleLF) {
-                    // this will read or fail
-                    String headerLine = readToLineFeedOrFail(buffer, maxHeaderSize);
-                    log.debug("read header line [{}]", headerLine);
-                    if (!headerLine.isEmpty()) {
-                        // split the header line
-                        String[] headerParts = HeaderParser.splitHeader(headerLine);
-                        Name headerName = Name.fromLiteral(headerParts[0]);
-                        if (headerName == null) {
-                            if (treatUnknownHeadersAsBody) {
-                                // cache this 'header' as a body line <-- useful for Outbound client mode
-                                currentMessage.addBodyLine(headerLine);
-                            } else {
-                                throw new IllegalStateException("Unhandled ESL header [" + headerParts[0] + ']');
-                            }
-                        }
-                        currentMessage.addHeader(headerName, headerParts[1]);
-                    } else {
-                        reachedDoubleLF = true;
-                    }
-                    // do not read in this line again
-                    checkpoint();
-                }
-                // have read all headers - check for content-length
-                if (currentMessage.hasContentLength()) {
+    protected void decode(ChannelHandlerContext ctx, ByteBuf buffer, List<Object> out) {
+        if (state() == State.READ_HEADER) {
+            try {
+                if (readHeaders(buffer) > 0) {
                     checkpoint(State.READ_BODY);
-                    log.debug("have content-length, decoding body ..");
-                    //  force the next section
-
-                    break;
-                } else {
-                    // end of message
-                    checkpoint(State.READ_HEADER);
-                    // send message upstream
-                    EslMessage decodedMessage = currentMessage;
-                    currentMessage = null;
-
-                    out.add(decodedMessage);
-                    break;
                 }
-
-            case READ_BODY:
-                /*
-                 *   read the content-length specified
-                 */
-                int contentLength = currentMessage.getContentLength();
-                if (contentLength > 0) {
-                    byte[] bytes = new byte[contentLength];
-                    buffer.readBytes(bytes);
-                    List<String> lines = readLines(bytes, contentLength);
-                    lines.forEach(line -> currentMessage.addBodyLine(line));
-                }
-
-//                ByteBuf bodyBytes = buffer.readBytes(contentLength);
-//				log.debug("read [{}] body bytes", bodyBytes.writerIndex());
-//				// most bodies are line based, so split on LF
-//				while (bodyBytes.isReadable()) {
-//					String bodyLine = readLine(bodyBytes, contentLength);
-//					log.debug("read body line [{}]", bodyLine);
-//					currentMessage.addBodyLine(bodyLine);
-//				}
-
-                // end of message
-                checkpoint(State.READ_HEADER);
-                // send message upstream
-                EslMessage decodedMessage = currentMessage;
+            } catch (DecoderException error) {
+                // The connection owner closes on protocol errors. Discard the invalid
+                // frame so channelInactive cannot decode it again during shutdown.
                 currentMessage = null;
-
-                out.add(decodedMessage);
-                break;
-
-            default:
-                throw new Error("Illegal state: [" + state + ']');
-        }
-    }
-
-    private String readToLineFeedOrFail(ByteBuf buffer, int maxLineLegth) throws TooLongFrameException {
-        StringBuilder sb = new StringBuilder(64);
-        while (true) {
-            // this read might fail
-            byte nextByte = buffer.readByte();
-            if (nextByte == LF) {
-                return sb.toString();
-            } else {
-                // Abort decoding if the decoded line is too large.
-                if (sb.length() >= maxLineLegth) {
-                    throw new TooLongFrameException(
-                            "ESL header line is longer than " + maxLineLegth + " bytes.");
-                }
-                sb.append((char) nextByte);
-            }
-        }
-    }
-
-    private String readLine(ByteBuf buffer, int maxLineLength) throws TooLongFrameException {
-        StringBuilder sb = new StringBuilder(64);
-        while (buffer.isReadable()) {
-            // this read should always succeed
-            byte nextByte = buffer.readByte();
-            if (nextByte == LF) {
-                return sb.toString();
-            } else {
-                // Abort decoding if the decoded line is too large.
-                if (sb.length() >= maxLineLength) {
-                    throw new TooLongFrameException(
-                            "ESL message line is longer than " + maxLineLength + " bytes.");
-                }
-                sb.append((char) nextByte);
+                buffer.skipBytes(actualReadableBytes());
+                throw error;
             }
         }
 
-        return sb.toString();
+        if (state() == State.READ_BODY) {
+            // ReplayingDecoder waits for all declared bytes before decoding or
+            // modifying the message, even when a UTF-8 character spans reads.
+            String body = buffer.readCharSequence(currentMessage.getContentLength(), StandardCharsets.UTF_8).toString();
+            addBodyLines(body);
+        }
+        // Empty replies are complete at the header delimiter, even on an idle socket.
+        finishMessage(out);
     }
 
-    private List<String> readLines(byte[] buffer, int maxLineLength) throws TooLongFrameException {
-        List<String> lines = new ArrayList<>();
-        StringBuilder sb = new StringBuilder();
-        for (byte nextByte : buffer) {
-            if (nextByte == LF) {
-                lines.add(sb.toString());
-                sb.delete(0, sb.length());
-                continue;
-            }
-            sb.append((char) nextByte);
+    private int readHeaders(ByteBuf buffer) {
+        if (currentMessage == null) {
+            currentMessage = new EslMessage();
         }
+        String line;
+        while (!(line = readHeaderLine(buffer)).isEmpty()) {
+            addHeader(line);
+            // Replaying a partial next line must not add this header twice.
+            checkpoint();
+        }
+        return currentMessage.hasContentLength() ? contentLength() : 0;
+    }
 
-        if (sb.length() > 0) {
-            lines.add(sb.toString());
+    private String readHeaderLine(ByteBuf buffer) {
+        // Search through the delimiter position. A shorter, unterminated line
+        // triggers a replay, while a full search without LF exceeds the limit.
+        int limit = maxHeaderSize == Integer.MAX_VALUE ? maxHeaderSize : maxHeaderSize + 1;
+        int length = buffer.bytesBefore(limit, LF);
+        if (length < 0) {
+            throw new TooLongFrameException("ESL header line exceeds " + maxHeaderSize + " bytes");
         }
-        return lines;
+        String line = buffer.readCharSequence(length, StandardCharsets.UTF_8).toString();
+        buffer.skipBytes(1);
+        return line;
+    }
+
+    private void addHeader(String line) {
+        String[] parts = HeaderParser.splitHeader(line);
+        Name name = Name.fromLiteral(parts[0]);
+        if (name != null) {
+            currentMessage.addHeader(name, parts[1]);
+        } else if (treatUnknownHeadersAsBody) {
+            // Outbound connect replies carry channel data in additional headers.
+            currentMessage.addBodyLine(line);
+        } else {
+            throw new IllegalStateException("Unhandled ESL header [" + parts[0] + ']');
+        }
+    }
+
+    private int contentLength() {
+        String value = currentMessage.getHeaderValue(Name.CONTENT_LENGTH);
+        for (int i = 0; i < value.length(); i++) {
+            char digit = value.charAt(i);
+            if (digit < '0' || digit > '9') {
+                throw new CorruptedFrameException("Invalid ESL Content-Length");
+            }
+        }
+        try {
+            return currentMessage.getContentLength();
+        } catch (NumberFormatException e) {
+            throw new CorruptedFrameException("Empty or overflowing ESL Content-Length", e);
+        }
+    }
+
+    private void addBodyLines(String body) {
+        int start = 0;
+        int end;
+        while ((end = body.indexOf(LF, start)) >= 0) {
+            currentMessage.addBodyLine(body.substring(start, end));
+            start = end + 1;
+        }
+        // Preserve empty lines, but a final LF does not create an extra line.
+        if (start < body.length()) {
+            currentMessage.addBodyLine(body.substring(start));
+        }
+    }
+
+    private void finishMessage(List<Object> out) {
+        out.add(currentMessage);
+        currentMessage = null;
+        checkpoint(State.READ_HEADER);
     }
 }
